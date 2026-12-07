@@ -63,6 +63,8 @@ sapctl screenshot --system QAS -o /tmp/qas.png   # 시스템명
 - **자재/문서 조회 + 캡처**: transact 로 navigate → 필드 set → vkey → screenshot (playbook §3 예시)
 - **값 읽기**: 필드 ID 알면 `{"read":"wnd[0]/usr/ctxtX"}`. 모르면 **screenshot 후 이미지 판독이 더 빠름** (Z-custom 트리 walk 는 느리거나 hang).
 - **화면 캡처**: `sapctl screenshot -o <path>` — 창을 앞으로 안 띄우고 캡처(occlusion·focus 무관, macOS=paintAll / Windows=PrintWindow). 기본은 최상위/활성 창(모달 우선). 특정 창은 `--wnd N`, 제목으로는 `--match "<창제목 일부>"`. PNG 를 Read 로 보고 요약.
+- **ALV 표 전체 읽기·파일 저장**: `sapctl --timeout 180 read-grid --id <그리드ID> [--allow-blank <빈칸허용열>] -o <파일.xlsx>`. `complete:true` 일 때만 결과를 쓴다. SAP 내보내기 메뉴 자동화가 아니라 그리드 읽기다(playbook §3.9·§3.10).
+- **요청은 하나씩**: macOS daemon 은 요청을 차례로 처리하고, 겹치면 `409 busy` 를 준다. 동시에 보내지 않는다. 실행 중인 SAP 호출은 끊지 못한다(playbook §1.5).
 
 ## 4. 안전 규칙 (중요)
 

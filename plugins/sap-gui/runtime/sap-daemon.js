@@ -6,11 +6,17 @@
 // Auth:     every request must carry  X-Token: <contents of ~/.sap-daemon/token>
 //
 // Endpoints (all POST take a JSON body; all responses are JSON):
-//   GET  /health                          → { ok, ts, conns, version }
+//   GET  /health                          → { ok, ts, conns, version, busy }
 //   POST /exec      { script, edt? }       → { ok, value | error }
 //   POST /snapshot  { id?, maxDepth? }     → { ok, tree }
 //   POST /screenshot{ path?, match? }      → { ok, path, w, h }
 //   POST /transact  { steps: [...] }       → { ok, results }   (see runStep)
+//
+// One request at a time: every route except /health runs under a single
+// request gate. A second caller waits up to lockWaitMs (default 10s) and then
+// gets 409 { error:"busy", busy:{route, heldMs} }. A request whose client
+// deadline (epoch ms, sent by sapctl) has already passed is not started
+// (408 "expired"), so a timed-out client never leaves a stale batch behind.
 //
 // Design notes learned during the spike:
 //   - SAP wrapper objects do their own threading; calling them ON the Swing EDT
@@ -21,7 +27,7 @@
 //     other windows. Frame.paintAll() renders the component tree directly, so
 //     it is occlusion- and multi-monitor-independent.
 
-var PORT  = 18765;
+var PORT  = Number(java.lang.System.getProperty("sapdaemon.port", "18765"));  // override only for tests
 var BIND  = "127.0.0.1";
 var TOKEN_PATH = java.lang.System.getProperty("user.home") + "/.sap-daemon/token";
 var CACHE_DIR  = java.lang.System.getProperty("user.home") + "/Library/Caches/sap-daemon";
@@ -57,6 +63,41 @@ function readToken() {
 }
 
 var EXPECTED_TOKEN = readToken();
+
+// ---- request gate (one SAP-touching request at a time) ----
+// SAP GUI for Java does not serialize our HTTP handler threads: two batches
+// sent at once interleave their steps on the same screen. The gate makes the
+// daemon process one request at a time.
+var GATE = new java.util.concurrent.Semaphore(1, true);
+var GATE_INFO = null;                 // { route, since } of the current holder
+var DEFAULT_LOCK_WAIT_MS = 10000;
+
+function nowMs() { return java.lang.System.currentTimeMillis(); }
+
+function gateBusyInfo() {
+  var g = GATE_INFO;
+  return g ? { route: g.route, heldMs: nowMs() - g.since } : null;
+}
+
+// Returns null when acquired, or an error object for the caller.
+function enterGate(route, body) {
+  var wait = (body.lockWaitMs != null) ? Number(body.lockWaitMs) : DEFAULT_LOCK_WAIT_MS;
+  if (body.deadline != null) wait = Math.min(wait, Number(body.deadline) - nowMs());
+  if (wait < 0) wait = 0;
+  if (!GATE.tryAcquire(wait, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+    return { code: 409, text: "Conflict",
+             body: { ok: false, error: "busy", busy: gateBusyInfo() } };
+  }
+  if (body.deadline != null && nowMs() > Number(body.deadline)) {
+    GATE.release();
+    return { code: 408, text: "Request Timeout",
+             body: { ok: false, error: "expired: client deadline passed before start" } };
+  }
+  GATE_INFO = { route: route, since: nowMs() };
+  return null;
+}
+
+function leaveGate() { GATE_INFO = null; GATE.release(); }
 
 // ---- EDT helper (only used for Swing paint) ----
 function runOnEDT(fn) {
@@ -234,6 +275,9 @@ function screenshot(path, match, enlarge) {
 //   { vkey: 0, wnd: 0 }                            → window.sendVKey
 //   { tab: "wnd[0]/usr/tabsTABSPR1/tabpSP02" }     → tab.select
 //   { selectRows: "wnd[1]/usr/tblXXX", rows: [0] } → table row select (others off)
+//   { readGrid: "wnd[0]/usr/cntlGRID1/shellcont/shell", columns?: [...],
+//     allowBlankColumns?: [...], keyColumns?: [...], totalRow?: "last",
+//     sumColumns?: [...], verify?: true }      → whole grid, settle-checked
 //   { select: "wnd[0]/usr/chkX", value: true }     → checkbox/radio setSelected
 //   { press: "wnd[1]/tbar[0]/btn[0]" }             → button.press
 //   { read: "wnd[0]/usr/ctxtX" }                   → returns getText
@@ -243,6 +287,242 @@ function screenshot(path, match, enlarge) {
 function abs(id, prefix) {
   if (id.indexOf("/app/") === 0) return id;       // already absolute
   return (prefix || "/app/con[0]/ses[0]") + "/" + id;
+}
+
+// ---- readGrid: read a whole ALV grid (GuiGridView) without lazy-load gaps ----
+// SAP sends grid rows to the front end only around the visible window, so a
+// cell read right after scrolling can come back empty before the data arrives.
+// readGrid scrolls one visible page at a time, waits until the session is idle,
+// and accepts a page only when two reads in a row are identical and every
+// cell is filled. A blank cell cannot be told apart from a cell that has not
+// arrived yet, so by default no blank is accepted; the caller names the
+// columns that may be legitimately blank (allowBlankColumns) and a row that
+// is blank in every column is never accepted. It never guesses: pages that do
+// not settle are reported (complete:false, unresolved/mismatches) instead of
+// filled in. A fixed sleep alone cannot prove a page is loaded.
+function jget(obj, name) {
+  var cap = name.charAt(0).toUpperCase() + name.substring(1);
+  if (typeof obj["get" + cap] === "function") return obj["get" + cap]();
+  if (typeof obj["is" + cap] === "function") return obj["is" + cap]();
+  return obj[name];
+}
+
+function toJsList(coll) {
+  if (coll == null) return [];
+  var out = [], i;
+  if (typeof coll.getLength === "function") {
+    for (i = 0; i < coll.getLength(); i++) out.push(String(coll.elementAt(i)));
+  } else if (typeof coll.size === "function") {
+    for (i = 0; i < coll.size(); i++) out.push(String(coll.get(i)));
+  } else if (coll.length != null) {
+    for (i = 0; i < coll.length; i++) out.push(String(coll[i]));
+  }
+  return out;
+}
+
+// Wait until the SAP session reports not busy. Returns false when the session
+// object has no busy flag (then only the settle check guards the read).
+function waitIdle(sess, untilMs) {
+  var probe;
+  try { probe = jget(sess, "busy"); } catch (e) { return false; }
+  if (probe == null) return false;
+  while (String(jget(sess, "busy")) === "true") {
+    if (nowMs() > untilMs) throw new java.lang.RuntimeException("timeout: session stayed busy");
+    Thread.sleep(50);
+  }
+  return true;
+}
+
+function readRows(grid, from, to, columns) {
+  var rows = [];
+  for (var r = from; r < to; r++) {
+    var row = [];
+    for (var c = 0; c < columns.length; c++) {
+      var v = grid.getCellValue(r, columns[c]);
+      row.push(v == null ? "" : String(v));
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+function sameRows(a, b) {
+  if (a == null || b == null || a.length !== b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    for (var j = 0; j < a[i].length; j++) if (a[i][j] !== b[i][j]) return false;
+  }
+  return true;
+}
+
+function isBlank(v) { return String(v).replace(/^\s+|\s+$/g, "") === ""; }
+
+// Cells that are blank but not allowed to be. In the total row (skipRow) only
+// the "row is not blank everywhere" rule applies: its key columns are usually
+// empty, but a total row with no value at all has not arrived.
+function missingRequired(rows, from, columns, allowBlank, skipRow) {
+  var miss = [];
+  for (var i = 0; i < rows.length; i++) {
+    var isTotal = (from + i === skipRow);
+    var filled = 0;
+    for (var c = 0; c < columns.length; c++) {
+      if (!isBlank(rows[i][c])) { filled++; continue; }
+      if (!isTotal && allowBlank.indexOf(columns[c]) < 0) miss.push({ row: from + i, column: columns[c] });
+    }
+    if (filled === 0) miss.push({ row: from + i, reason: "empty row" });
+  }
+  return miss;
+}
+
+// Parse a shown amount into an exact java.math.BigDecimal.
+// Returns null for a blank cell and false for text that is not a number.
+function parseAmount(v, decimalSep) {
+  var t = String(v).replace(/\s/g, "");
+  if (t === "") return null;
+  var neg = false;
+  if (t.charAt(t.length - 1) === "-") { neg = true; t = t.substring(0, t.length - 1); }
+  if (t.charAt(0) === "-") { neg = true; t = t.substring(1); }
+  var group = decimalSep === "," ? "." : ",";
+  t = t.split(group).join("");
+  if (decimalSep === ",") t = t.replace(",", ".");
+  if (!/^\d+(\.\d+)?$/.test(t)) return false;
+  var n = new java.math.BigDecimal(t);
+  return neg ? n.negate() : n;
+}
+
+function readGrid(step, sess, prefix, deadline) {
+  var started = nowMs();
+  var timeoutMs = step.timeoutMs != null ? Number(step.timeoutMs) : 120000;
+  var until = started + timeoutMs;
+  if (deadline != null) until = Math.min(until, Number(deadline));
+  var settleMs = step.settleMs != null ? Number(step.settleMs) : 150;
+  var maxRetries = step.maxRetries != null ? Number(step.maxRetries) : 8;
+  var maxRows = step.maxRows != null ? Number(step.maxRows) : 20000;
+
+  var grid = application.findById(abs(step.readGrid, prefix));
+  if (grid == null) throw new java.lang.RuntimeException("grid not found: " + step.readGrid);
+  var rowCount = Number(jget(grid, "rowCount"));
+  if (!(rowCount >= 0)) throw new java.lang.RuntimeException("grid has no rowCount: " + step.readGrid);
+  if (rowCount > maxRows) throw new java.lang.RuntimeException("grid has " + rowCount + " rows > maxRows " + maxRows + "; narrow the query or raise maxRows");
+  var visible = Number(jget(grid, "visibleRowCount"));
+  var page = Number(step.pageSize || visible || 10);
+  if (visible > 0 && page > visible) page = visible;   // never read past the loaded window
+  if (!(page >= 1)) page = 1;
+  var columns = step.columns ? step.columns.slice(0) : toJsList(jget(grid, "columnOrder"));
+  if (columns.length === 0) throw new java.lang.RuntimeException("no columns: pass columns:[...] (grid columnOrder unavailable)");
+  var allowBlank = step.allowBlankColumns || [];
+  for (var q = 0; q < allowBlank.length; q++) {
+    if (columns.indexOf(allowBlank[q]) < 0) throw new java.lang.RuntimeException("allowBlankColumns not in columns: " + allowBlank[q]);
+  }
+  var tIdx = null;
+  if (step.totalRow != null) {
+    tIdx = step.totalRow === "first" ? 0 : (step.totalRow === "last" ? rowCount - 1 : Number(step.totalRow));
+    if (!(tIdx >= 0 && tIdx < rowCount)) throw new java.lang.RuntimeException("totalRow out of range: " + step.totalRow);
+  }
+  var origFirst = null;
+  try { origFirst = Number(jget(grid, "firstVisibleRow")); } catch (e) {}
+
+  var stats = { pages: 0, rereads: 0, busyFlag: null };
+  var unresolved = [], timedOut = false;
+
+  function passRead() {
+    var all = [];
+    for (var start = 0; start < rowCount; start += page) {
+      var end = Math.min(start + page, rowCount);
+      grid.setFirstVisibleRow(start);
+      var prev = null, cur = null, ok = false;
+      for (var attempt = 0; attempt <= maxRetries; attempt++) {
+        if (nowMs() > until) { timedOut = true; break; }
+        var hasBusy = waitIdle(sess, until);
+        if (stats.busyFlag == null) stats.busyFlag = hasBusy;
+        Thread.sleep(settleMs * (attempt === 0 ? 1 : Math.min(attempt, 4)));
+        cur = readRows(grid, start, end, columns);
+        if (attempt > 0) stats.rereads++;
+        if (nowMs() > until) { timedOut = true; break; }   // a read that ends late does not count
+        if (sameRows(prev, cur) && missingRequired(cur, start, columns, allowBlank, tIdx).length === 0) { ok = true; break; }
+        prev = cur;
+      }
+      stats.pages++;
+      if (cur == null) cur = readRows(grid, start, end, columns);
+      if (!ok) {
+        var miss = missingRequired(cur, start, columns, allowBlank, tIdx);
+        if (miss.length === 0) miss = [{ rows: [start, end - 1], reason: "page did not settle" }];
+        unresolved = unresolved.concat(miss);
+      }
+      all = all.concat(cur);
+      if (timedOut) break;
+    }
+    return all;
+  }
+
+  var rows = passRead();
+  var mismatches = [];
+  if (step.verify !== false && !timedOut && rows.length === rowCount) {
+    var unresolvedFirst = unresolved;
+    unresolved = [];
+    var second = passRead();
+    for (var i = 0; i < rows.length && i < second.length; i++) {
+      for (var j = 0; j < columns.length; j++) {
+        if (rows[i][j] !== second[i][j]) mismatches.push({ row: i, column: columns[j], first: rows[i][j], second: second[i][j] });
+      }
+    }
+    unresolved = unresolvedFirst.concat(unresolved);
+  }
+
+  if (origFirst != null && step.restoreScroll !== false) {
+    try { grid.setFirstVisibleRow(origFirst); } catch (e) {}
+  }
+
+  // optional checks: duplicate keys and a total row
+  var dupKeys = [];
+  if (step.keyColumns) {
+    var seen = Object.create(null), kidx = [];
+    for (var k = 0; k < step.keyColumns.length; k++) kidx.push(columns.indexOf(step.keyColumns[k]));
+    for (var r = 0; r < rows.length; r++) {
+      var key = [];
+      for (var m = 0; m < kidx.length; m++) key.push(kidx[m] >= 0 ? rows[r][kidx[m]] : "");
+      var ks = key.join("\u0001");
+      if (seen[ks] !== undefined) { if (dupKeys.length < 50) dupKeys.push({ key: key, rows: [seen[ks], r] }); }
+      else seen[ks] = r;
+    }
+  }
+  var totals = null, totalsOk = true;
+  if (tIdx != null && step.sumColumns && rows.length === rowCount) {
+    var dec = step.decimalSep || ".";
+    totals = { totalRowIndex: tIdx, columns: {} };
+    for (var s2 = 0; s2 < step.sumColumns.length; s2++) {
+      var col = step.sumColumns[s2], ci = columns.indexOf(col), bad = 0;
+      var sum = java.math.BigDecimal.ZERO;
+      if (ci < 0) throw new java.lang.RuntimeException("sumColumns not in columns: " + col);
+      for (var r2 = 0; r2 < rows.length; r2++) {
+        if (r2 === tIdx) continue;
+        var n = parseAmount(rows[r2][ci], dec);
+        if (n === null) continue;
+        if (n === false) { bad++; continue; }
+        sum = sum.add(n);
+      }
+      var tv = parseAmount(rows[tIdx][ci], dec);
+      // exact decimal comparison (no tolerance, no floating point)
+      var match = (tv !== null && tv !== false && bad === 0 && sum.compareTo(tv) === 0);
+      if (!match) totalsOk = false;
+      totals.columns[col] = { sumOfRows: String(sum.toPlainString()), totalRowValue: rows[tIdx][ci],
+                              unparsable: bad, match: match };
+    }
+  }
+
+  if (nowMs() > until) timedOut = true;
+  var blankCounts = {};
+  for (var b = 0; b < columns.length; b++) {
+    var nb = 0;
+    for (var r3 = 0; r3 < rows.length; r3++) if (r3 !== tIdx && isBlank(rows[r3][b])) nb++;
+    blankCounts[columns[b]] = nb;
+  }
+  var complete = !timedOut && rows.length === rowCount && unresolved.length === 0 && mismatches.length === 0 && totalsOk;
+  return { readGrid: step.readGrid, complete: complete, rowCount: rowCount, readRows: rows.length,
+           pageSize: page, columns: columns, rows: rows,
+           unresolved: unresolved.slice(0, 200), mismatches: mismatches.slice(0, 200),
+           duplicateKeys: dupKeys, totals: totals, timedOut: timedOut, blankCounts: blankCounts,
+           stats: { pages: stats.pages, rereads: stats.rereads, sessionBusyFlag: stats.busyFlag,
+                    ms: nowMs() - started } };
 }
 
 function runStep(step, tgt) {
@@ -285,6 +565,9 @@ function runStep(step, tgt) {
     var want = {}; for (var i = 0; i < step.rows.length; i++) want[step.rows[i]] = true;
     for (var j = 0; j < rows.getLength(); j++) rows.elementAt(j).setSelected(!!want[j]);
     return { selectRows: step.selectRows, selected: step.rows };
+  }
+  if (step.readGrid != null) {
+    return readGrid(step, application.findById(prefix), prefix, tgt.deadline);
   }
   if (step.press != null) {
     application.findById(abs(step.press, prefix)).press();
@@ -357,6 +640,7 @@ function sendJSON(pw, code, codeText, obj) {
 }
 
 function handle(sock) {
+  var gated = false;
   var br = new java.io.BufferedReader(new java.io.InputStreamReader(sock.getInputStream(), "UTF-8"));
   var pw = new java.io.PrintWriter(new java.io.OutputStreamWriter(sock.getOutputStream(), "UTF-8"));
   try {
@@ -387,11 +671,22 @@ function handle(sock) {
 
     log("req " + method + " " + path + " bodyLen=" + bodyStr.length);
 
+    if (path !== "/health") {
+      var gateErr = enterGate(path, bodyJson);
+      if (gateErr) {
+        log("gate " + gateErr.code + " " + path);
+        sendJSON(pw, gateErr.code, gateErr.text, gateErr.body);
+        return;
+      }
+      gated = true;
+    }
+
     if (method === "GET" && path === "/health") {
       var conns = -1;
       try { conns = application.getConnections().getLength(); } catch (e) {}
       sendJSON(pw, 200, "OK", { ok: true, ts: ts(), conns: conns, port: PORT,
-                                version: application.getMajorVersion() + "." + application.getMinorVersion() });
+                                version: application.getMajorVersion() + "." + application.getMinorVersion(),
+                                busy: gateBusyInfo() });
 
     } else if ((method === "GET" || method === "POST") && path === "/targets") {
       try {
@@ -461,8 +756,16 @@ function handle(sock) {
       var results = [];
       try {
         var tgt4 = resolveTarget(bodyJson);
+        tgt4.deadline = bodyJson.deadline;
         var steps = bodyJson.steps || [];
         for (var i = 0; i < steps.length; i++) {
+          if (bodyJson.deadline != null && nowMs() > Number(bodyJson.deadline)) {
+            // The client already gave up; do not run the rest of the batch.
+            results.push({ error: "stopped: client deadline passed", step: steps[i] });
+            sendJSON(pw, 200, "OK", { ok: false, target: { con: tgt4.con, ses: tgt4.ses },
+                                      results: results, error: "stopped before step " + i + ": client deadline passed" });
+            return;
+          }
           try {
             results.push(runStep(steps[i], tgt4));
           } catch (se) {
@@ -487,6 +790,7 @@ function handle(sock) {
     log("handle err: " + e);
     try { sendJSON(pw, 500, "Error", { ok: false, error: String(e) }); } catch (e2) {}
   } finally {
+    if (gated) leaveGate();
     try { sock.close(); } catch (e) {}
   }
 }
@@ -575,7 +879,7 @@ try {
 
 // Always auto-dismiss SAP's "script finished" popup (fires whether or not we
 // bound the port — the -f script returns in both cases).
-dismissFinishDialogs();
+if (java.lang.System.getProperty("sapdaemon.noDismiss") == null) dismissFinishDialogs();
 
 if (server != null) {
   startSweeper();

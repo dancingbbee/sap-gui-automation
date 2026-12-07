@@ -11,7 +11,7 @@
 - daemon 은 **사용자가 SAP GUI 를 띄우고 Logon Pad 에서 한 번 로그인한 상태**에서만 의미 있다. JVM 이 없거나 미로그인이면 `conns=0`.
 - 토큰: 모든 요청(`/health` 제외)은 `~/.sap-daemon/token` 의 값을 `X-Token` 헤더로 보내야 함. `sapctl` 이 자동 처리.
 - **쓰기 작업 주의**: `setText` + `sendVKey` 는 실제 SAP 트랜잭션을 친다. 조회(MM03, 표시 모드)는 안전하지만 생성/변경(MM01, CO01, ME21N…)은 사용자 확인 후 실행. 저장(`/11` = Ctrl+S, 저장 버튼)은 명시 지시 없이는 누르지 말 것.
-- 값을 "읽기"만 할 때는 트리 walk 보다 **screenshot → 이미지 판독**이 빠르고 안전 (lazy-load roundtrip 회피).
+- 값을 "읽기"만 할 때는 트리 walk 보다 **screenshot → 이미지 판독**이 빠르고 안전 (lazy-load roundtrip 회피). 단 ALV 표 전체를 데이터로 받아야 하면 §3.9 `read-grid`.
 
 ## 1. 핵심 호출 형태
 
@@ -68,7 +68,13 @@ sapctl transact steps.json --match "BOM"      # 창 제목에 BOM 포함된 세�
 - `exec` 스크립트 스코프엔 타겟 헬퍼 주입됨: **`T`** = 타겟 경로 prefix 문자열, **`sess`** = 세션 객체. 예: `sapctl exec --con 0 --ses 1 'sess.findById("wnd[0]/tbar[0]/okcd").setText("/nVA03")'`
 - transact step 의 상대 id (`wnd[0]/usr/...`) 는 자동으로 타겟 prefix 가 붙음.
 
-**여러 창 동시 제어**: 각 호출에 다른 타겟을 주면 여러 창을 번갈아 제어 가능 (실측됨). SAP 가 automation 호출을 내부 mutex 로 직렬화하므로 물리적 동시는 아니지만 ms 단위로 번갈아 처리 → 체감상 동시. "DEV 에서 조회하며 QAS 에서 확인" 류 워크플로우 OK.
+**한 번에 요청 하나 (macOS daemon)**: daemon 은 `/health` 를 뺀 모든 요청을 **하나씩** 처리한다. 앞 요청이 끝나지 않았으면 뒤 요청은 최대 10초(`lockWaitMs`) 기다린 뒤 `409 {"error":"busy","busy":{"route","heldMs"}}` 를 받는다. 이전 판처럼 두 배치의 step 이 한 화면에서 섞이지 않는다.
+- 여러 에이전트·여러 창을 쓸 때도 요청은 차례로 간다. 다른 창은 `--con/--ses` 로 고르되, **동시에 보내지 않는다**.
+- `busy` 를 받으면 같은 요청을 잠시 뒤 다시 보낸다. 어떤 요청이 잡고 있는지는 `sapctl health` 의 `busy` 로 본다.
+- `sapctl` 은 요청마다 «클라이언트가 기다리는 마감 시각» 을 보낸다. 마감이 지난 요청은 시작하지 않고(`408`), `transact` 배치는 step 과 step 사이에서 마감을 보고 남은 step 을 멈춘다.
+- **한계**: 이미 실행 중인 SAP 호출이나 `exec` 스크립트는 중간에 끊지 못한다. SAP 가 응답하지 않아 호출이 돌아오지 않으면 그 요청이 계속 순번을 잡고, 다른 세션 요청까지 `409 busy` 가 된다.
+- 멈춤 복구: `sapctl health` 의 `busy.heldMs` 가 계속 커지면 SAP 응답 멈춤이다. 사람이 SAP 창(또는 SAP GUI)을 닫고 다시 열면 순번도 풀린다. 에이전트가 SAP 를 강제 종료하지 않는다.
+- 사용자가 쓰는 창과 에이전트 창을 나눈다: 사용자가 `/o` 로 새 창(세션)을 열어 에이전트 전용으로 주고, 에이전트는 그 `--ses` 만 쓴다. 사용자가 같은 창을 동시에 만지면 결과를 보장하지 않는다.
 
 ## 2. ID 경로 규칙
 
@@ -175,9 +181,39 @@ echo '{"steps":[{"read":"wnd[0]/sbar"}]}' | sapctl transact -   # → "E:자재 
 1. **조회조건을 반드시 바운딩한다 — 특히 회사코드/플랜트**. 조건 없이(또는 너무 넓게) F8 하면 전체 스캔이 되어 수 분씩 걸리고 결과 ALV 도 거대해진다. **회사코드(BUKRS)·플랜트(WERKS)는 거의 모든 조직 단위 리포트의 1차 필터**이니 **무조건 채워서 행수를 좁힌다.** 추가로 날짜/문서번호 범위 등으로 더 좁힐 수 있으면 좁힌다.
    - 구체 코드값(회사코드/플랜트 번호 등)은 **환경마다 다르다** — 각자 환경의 로컬 KB/skill 에 default 가 있으면 그걸 쓰고, 없으면 사용자에게 묻는다. (이 public plugin 은 회사 코드값을 담지 않는다.)
 2. **무거운 쿼리는 타임아웃을 늘린다**. 기본 HTTP 타임아웃은 30초라 큰 리포트 F8 은 초과할 수 있다 → `sapctl --timeout 180 transact ...`. **클라이언트가 타임아웃나도 쿼리는 서버에서 계속 실행**되며, con 이 풀리면 다음 호출이 즉시 응답한다(긴 `--timeout` 단일 호출로 완료를 기다리는 게 효율적). 빠져나올 땐 okcd `/n` 으로 한 번에 Easy Access 복귀.
-3. **ALV 결과 read 는 OS 차이가 있다**:
-   - **macOS(SAP GUI for Java)**: ALV `GuiGridView` 가 scripting 트리에 **노출되지 않는다** (`wnd[0]/usr` 자식 0개) → `snapshot`/`read` 로 셀을 못 읽는다. **screenshot 이미지 판독이 유일·정답**. (실측: ZMMR류 리포트 결과 그리드)
-   - **Windows(COM)**: `GuiGridView` 가 노출돼 셀 직접 read 가 보통 가능(`GetCellValue`). 그래도 행수 많으면 screenshot 이 빠를 때가 많다.
+3. **ALV 결과는 `read-grid` 로 읽는다 (macOS)**:
+   - 많은 리포트에서 macOS(SAP GUI for Java)도 ALV `GuiGridView` 를 `findById` 로 잡고 `getCellValue` 로 읽을 수 있다(사용자 실측: ZSDR5010N·ZSDR9030·ZSDR5070). 일부 화면은 `snapshot` 트리에 그리드가 안 보일 수 있다 — 그때만 screenshot 판독으로 간다.
+   - **그리드는 보이는 구간 근처 행만 프런트에 받는다(지연 적재)**. 스크롤 직후 바로 읽으면 빈 칸이 온다 → 행 끝 몇 줄 누락, 수량 빈 칸, 제품 누락이 생긴다. `getCellValue` 를 직접 돌리지 말고 `sapctl read-grid` 를 쓴다(§3.9).
+   - **Windows(COM)**: `GetCellValue` 로 셀 read 가 된다. `read-grid` 는 아직 macOS 전용이다.
+
+## 3.9 ALV 표 전체 읽기 · 파일로 저장 (`read-grid`)
+
+```bash
+# 그리드 ID 는 먼저 snapshot 으로 찾는다 (화면마다 다름. 보통 wnd[0]/usr/cntl<이름>/shellcont/shell)
+sapctl --timeout 180 read-grid --id 'wnd[0]/usr/cntlGRID1/shellcont/shell' \
+  --allow-blank BEMERK --keys VBELN,POSNR --total-row last --sum KWMENG \
+  -o ~/Downloads/zsdr5010n-20261207.xlsx
+```
+
+- 동작: 한 화면 분량씩 내려가며, 세션이 바쁘지 않을 때까지 기다리고, **같은 구간을 두 번 연속 같게 읽고 빈 칸이 없을 때만** 받아들인다. 끝까지 읽은 뒤 표 전체를 한 번 더 읽어 첫 번째와 비교한다.
+- 결과 `complete:true` 일 때만 믿는다. `false` 면 `unresolved`(빈 칸으로 남은 필수 칸)·`mismatches`(두 번 읽기 차이)·`totals`(합계 불일치)를 보고, **값을 추측해 채우지 않는다**.
+- **빈 칸 규칙**: 빈 칸이 «원래 비어 있음» 인지 «아직 안 옴» 인지는 화면에서 구별할 수 없다. 그래서 기본은 **모든 열의 빈 칸을 미도착으로 보고** 다시 읽는다. 끝까지 비면 `complete:false`.
+- `--allow-blank`: 원래 비어 있을 수 있는 열(비고 등)만 적는다. 이 열의 빈 칸은 받아들이지만 **도착을 증명하지 못한다** — 열마다 빈 칸 수(`blankCounts`)를 보고, 숫자 열이면 `--sum` 합계 대조를 함께 쓴다. 모든 열이 빈 행은 어떤 경우에도 받아들이지 않는다. 합계 행은 빈 칸 검사에서 뺀다.
+- `--keys`: 중복 키 행을 `duplicateKeys` 로 알려 준다(지우지 않는다).
+- `--total-row`·`--sum`: 화면의 합계 행과 나머지 행의 합을 비교한다. 화면에 보이는 소수 자릿수에서 정확히 같아야 한다. 합계 행 위치는 화면마다 다르니 먼저 screenshot 으로 확인한다. 숫자 형식이 `1.234,5` 이면 `--decimal-sep ,`.
+- `-o`: `.xlsx`(권장, 모든 칸을 텍스트로 저장 → 앞자리 0 보존) 또는 `.csv`(UTF-8 BOM). 같은 이름 파일이 있으면 **덮어쓰지 않고 실패**한다(`--overwrite` 로만 덮어씀). 읽기가 불완전하면 저장하지 않는다(`--allow-incomplete` 를 주면 `*.INCOMPLETE.xlsx` 로 저장).
+- 이것은 SAP 의 «내보내기» 기능이 아니라 **화면 그리드를 읽어 파일로 만드는 것**이다. SAP 가 이 읽기 방식을 공식 보장하지 않으므로 합계·건수 대조를 함께 쓴다.
+- 행 수 상한 기본 20,000(`--max-rows`). 더 큰 결과는 조회 조건을 좁히거나 배경 작업 + 스풀(§3.10)로 받는다.
+
+## 3.10 SAP 내보내기 메뉴 · 큰 조회 · 기타 제약 (macOS)
+
+- **ALV 내보내기 메뉴(`&XXL`·`&PC`)**: 스크립트로 메뉴를 고를 수는 있지만 그 뒤 **저장 창**이 뜬다. macOS 에서 이 창의 파일명 입력·덮어쓰기 확인을 스크립트로 다루는 방법은 확인되지 않았다 → 자동화에 쓰지 않는다. 필요하면 사람이 직접 저장한다.
+- **OK 코드 `%PC`**: 고전 목록 화면 기능이다. ALV 그리드 화면에는 없어서 «선택할 수 없는 기능» 이 나온다(권한 문제가 아님, 추정). 스풀 목록 화면에서는 된다.
+- **넓은 조회가 몇 분 뒤 끊김(TIME_OUT)**: 대화 작업 실행 시간 한도(서버 설정 `rdisp/scheduler/prio_high/max_runtime`, 옛 커널 `rdisp/max_wprun_time`) 때문이다. 플러그인으로 늘릴 수 없다. 조건을 나눠 여러 번 조회하거나, 배경 작업(SM36) + 스풀로 실행한다. 스풀은 텍스트·PDF(`RSTXPDFT4`)로 저장하거나 «Spool list recipient» 로 메일 받을 수 있다(SAP 메일 설정 필요, Basis 담당).
+- **스크립트로 못 다루는 화면**(일부 트리·특수 컨트롤): `snapshot` 에 안 보이면 screenshot 판독으로 간다. 표준 트랜잭션은 같은 데이터를 주는 다른 리포트·표를 쓰는 편이 낫다.
+- **클립보드**: 플러그인은 클립보드를 쓰지 않는다. 클립보드를 쓰는 방법(복사·붙여넣기)은 사용자 작업과 섞이므로 에이전트 자동화에 쓰지 않는다.
+- **입력칸 잔류값**: `set` 으로 새 값을 넣은 뒤 결과의 `value` 를 확인한다. 조회 전 `{"tcode":...}` 로 화면을 새로 열면 이전 입력이 남지 않는다.
+- **앞자리 0**: `read-grid` 는 값을 글자 그대로 준다. 0 을 지울지는 **열마다** 정한다 — 문서번호·자재번호 같은 식별자는 화면 표시 그대로 두고, 수량·금액만 숫자로 바꾼다. 일괄로 0 을 지우면 서로 다른 코드가 같아질 수 있다.
 
 ## 4. 자주 쓰는 vkey
 
@@ -209,8 +245,11 @@ sapctl exec 'var s=application.findById("/app/con[0]/ses[0]"); "wnd1=" + (s.find
 | exec 가 timeout | EDT 에 SAP API 호출 wrap 함. `--edt` 빼기 (기본 OFF 가 정답) |
 | `findById` null | 화면이 예상과 다름. 먼저 snapshot 으로 실제 트리 확인 |
 | getChildren hang | Z-custom container lazy-load. 트리 walk 포기, screenshot 으로 |
-| 리포트 F8 이 timeout / 응답 없음 | 조회조건 너무 넓어 전체 스캔. ① 회사코드·플랜트 등으로 좁히고 ② `--timeout 180`. 쿼리는 서버에서 계속 도니 긴 timeout 단일 호출로 완료 대기. 빠져나올 땐 okcd `/n`. (§3.7) |
-| ALV 결과 셀이 `snapshot`/`read` 로 안 잡힘 (macOS) | SAP GUI for Java 가 `GuiGridView` 를 트리에 노출 안 함(`usr` 자식 0). **screenshot 이미지 판독** 사용. Windows COM 은 GuiGridView 셀 read 가능. (§3.7) |
+| 리포트 F8 이 timeout / 응답 없음 | 조회조건 너무 넓어 전체 스캔. ① 회사코드·플랜트 등으로 좁히고 ② `--timeout 180`. 서버 쪽 실행 한도(TIME_OUT)에 걸리면 조건을 나누거나 배경 작업으로. 빠져나올 땐 okcd `/n`. (§3.7, §3.10) |
+| `409 busy` | 다른 요청이 처리 중. `sapctl health` 의 `busy` 확인 후 다시 보냄. 동시에 여러 요청을 보내지 않는다. (§1.5) |
+| ALV 행 끝 몇 줄·수량이 빈 칸 | 지연 적재. `getCellValue` 직접 읽기 대신 `sapctl read-grid`(빈 칸은 기본 미도착 처리). `complete:false` 면 결과를 쓰지 않는다. (§3.9) |
+| `busy.heldMs` 가 계속 커짐 | SAP 응답 멈춤. 실행 중 호출은 끊을 수 없다. 사람이 SAP 창을 닫고 다시 연다. (§1.5) |
+| ALV 결과 셀이 `snapshot`/`read` 로 안 잡힘 (macOS) | 화면에 따라 그리드가 트리에 안 보일 수 있음. 그리드 ID 를 알면 `read-grid --id` 로 직접 시도, 안 되면 screenshot 판독. (§3.7) |
 | 스크린샷이 엉뚱한 창 | 기본은 타겟 세션의 **최상위/활성 창**(모달 우선). 특정 창은 `--wnd N`(0=메인, 1=첫 모달), 또는 `--match` 로 창 제목 substring. |
 | 모달 popup 이 안 잡히고 뒤 메인화면만 캡처됨 | 기본이 최상위 창이라 보통 자동으로 모달이 잡힘. 명시하려면 `--wnd 1`. (Windows=PrintWindow 로 모달 hwnd 직접 / macOS=`Window.getWindows()` 로 `SAPDialog` 모달까지 paintAll — `Frame.getFrames()` 는 Dialog 를 못 봄) |
 | 모달 캡처가 큰 여백으로 채워짐 | 구버전(2.1.0)에서 enlarge 가 고정 레이아웃 모달까지 키워 발생(이슈 #2). **2.1.1+ 에서 모달은 확대 스킵** — native 크기로 선명하게 캡처. |
