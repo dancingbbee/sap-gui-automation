@@ -12,11 +12,13 @@ Examples:
     sapctl snapshot --id 'wnd[0]/usr' --depth 3
     sapctl screenshot --match 100-100 -o /tmp/mat.png
     sapctl transact steps.json        # steps.json = {"steps":[...]} or [...]
+    sapctl read-grid --id 'wnd[0]/usr/cntlGRID1/shellcont/shell' -o out.xlsx
 """
 import argparse
 import json
 import os
 import sys
+import time
 
 # Force UTF-8 stdout so non-ASCII SAP text (한글/日本語) isn't mangled by the
 # OS code page (e.g. Windows CP949). Consumers (Claude Code) read UTF-8.
@@ -27,6 +29,7 @@ except Exception:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from backends import select_backend
+from grid_export import write_table
 
 
 def emit(obj, raw=False):
@@ -52,6 +55,19 @@ def target_body(args):
         if v is not None:
             body[k] = v
     return body
+
+
+def with_deadline(body, timeout):
+    """Tell the daemon when this client stops waiting (epoch ms). The daemon
+    does not start a request whose client already gave up, and stops a
+    transact batch between steps once it passes. It cannot interrupt a SAP
+    call or an exec script that is already running."""
+    body["deadline"] = int((time.time() + max(timeout - 1, 1)) * 1000)
+    return body
+
+
+def csv_list(v):
+    return [x.strip() for x in v.split(",") if x.strip()] if v else None
 
 
 def main():
@@ -92,6 +108,25 @@ def main():
     pc.add_argument("--no-enlarge", action="store_true",
                     help="capture at current size (macOS: skip off-screen enlarge)")
 
+    pg = sub.add_parser("read-grid",
+                        help="read a whole ALV grid with load checks; optionally save .xlsx/.csv")
+    pg.add_argument("--id", required=True, help="grid id, e.g. wnd[0]/usr/cntlGRID1/shellcont/shell")
+    pg.add_argument("--columns", default=None, help="comma list of column names (default: grid order)")
+    pg.add_argument("--allow-blank", default=None,
+                    help="comma list of columns that may be legitimately empty; every other "
+                         "column must be filled or the read is not complete")
+    pg.add_argument("--keys", default=None, help="comma list of key columns (duplicate check)")
+    pg.add_argument("--total-row", default=None, help="'first', 'last' or a row index")
+    pg.add_argument("--sum", default=None, help="comma list of columns to check against the total row")
+    pg.add_argument("--decimal-sep", default=".", choices=[".", ","])
+    pg.add_argument("--max-rows", type=int, default=None)
+    pg.add_argument("--no-verify", action="store_true", help="skip the second full read")
+    pg.add_argument("-o", "--out", default=None, help="save to .xlsx (recommended) or .csv")
+    pg.add_argument("--overwrite", action="store_true", help="replace an existing output file")
+    pg.add_argument("--allow-incomplete", action="store_true",
+                    help="save even when the read is not complete (file name gets .INCOMPLETE)")
+    add_target_flags(pg)
+
     pt = sub.add_parser("transact", help="run a declarative step list from a JSON file ('-' = stdin)")
     pt.add_argument("file")
     add_target_flags(pt)
@@ -114,7 +149,7 @@ def main():
         body.update({"script": args.script, "edt": args.edt})
         if args.match is not None:
             body["match"] = args.match
-        return emit(be.exec_(body, args.timeout), args.raw)
+        return emit(be.exec_(with_deadline(body, args.timeout), args.timeout), args.raw)
     if args.cmd == "snapshot":
         body = target_body(args)
         body["maxDepth"] = args.depth
@@ -122,7 +157,7 @@ def main():
             body["id"] = args.id
         if args.match is not None:
             body["match"] = args.match
-        return emit(be.snapshot(body, args.timeout), args.raw)
+        return emit(be.snapshot(with_deadline(body, args.timeout), args.timeout), args.raw)
     if args.cmd == "screenshot":
         body = {}
         if args.out:
@@ -133,7 +168,7 @@ def main():
                 body[k] = v
         if args.no_enlarge:
             body["enlarge"] = False
-        return emit(be.screenshot(body, args.timeout), args.raw)
+        return emit(be.screenshot(with_deadline(body, args.timeout), args.timeout), args.raw)
     if args.cmd == "transact":
         text = sys.stdin.read() if args.file == "-" else open(args.file).read()
         parsed = json.loads(text)
@@ -142,8 +177,58 @@ def main():
         body["steps"] = steps
         if args.match is not None:
             body["match"] = args.match
-        return emit(be.transact(body, args.timeout), args.raw)
+        return emit(be.transact(with_deadline(body, args.timeout), args.timeout), args.raw)
+    if args.cmd == "read-grid":
+        return read_grid(be, args)
     return 2
+
+
+def read_grid(be, args):
+    step = {"readGrid": args.id, "verify": not args.no_verify,
+            "timeoutMs": max(args.timeout - 2, 1) * 1000}
+    for key, val in (("columns", csv_list(args.columns)), ("allowBlankColumns", csv_list(args.allow_blank)),
+                     ("keyColumns", csv_list(args.keys)), ("sumColumns", csv_list(args.sum))):
+        if val:
+            step[key] = val
+    if args.total_row is not None:
+        tr = args.total_row
+        step["totalRow"] = tr if tr in ("first", "last") else int(tr)
+        step["decimalSep"] = args.decimal_sep
+    if args.max_rows is not None:
+        step["maxRows"] = args.max_rows
+    body = target_body(args)
+    if args.match is not None:
+        body["match"] = args.match
+    body["steps"] = [step]
+    res = be.transact(with_deadline(body, args.timeout), args.timeout)
+    grid = (res.get("results") or [None])[-1] if res.get("ok") else None
+    if not isinstance(grid, dict) or "rows" not in grid:
+        res["ok"] = False   # e.g. Windows backend: readGrid is macOS-only for now
+        return emit(res, args.raw)
+    out = {"ok": bool(grid.get("complete")), "complete": grid.get("complete"),
+           "rowCount": grid.get("rowCount"), "readRows": grid.get("readRows"),
+           "columns": grid.get("columns"), "unresolved": grid.get("unresolved"),
+           "mismatches": grid.get("mismatches"), "duplicateKeys": grid.get("duplicateKeys"),
+           "totals": grid.get("totals"), "timedOut": grid.get("timedOut"),
+           "blankCounts": grid.get("blankCounts"), "stats": grid.get("stats")}
+    if args.out:
+        path = args.out
+        if not grid.get("complete"):
+            if not args.allow_incomplete:
+                out["saved"] = None
+                out["error"] = "read not complete; nothing saved (see unresolved/mismatches/totals)"
+                return emit(out, args.raw)
+            root, ext = os.path.splitext(path)
+            path = root + ".INCOMPLETE" + ext
+        try:
+            out["saved"] = write_table(path, grid["columns"], grid["rows"], overwrite=args.overwrite)
+        except (FileExistsError, ValueError, OSError) as e:
+            out["ok"] = False
+            out["saved"] = None
+            out["error"] = str(e)
+    else:
+        out["rows"] = grid["rows"]
+    return emit(out, args.raw)
 
 
 if __name__ == "__main__":
